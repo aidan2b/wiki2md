@@ -204,6 +204,24 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Only fetch the intro/summary section",
     )
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        help=(
+            "Override OUTPUT_DIR (e.g. an Obsidian vault root). "
+            "Relative paths resolve from the current directory."
+        ),
+    )
+    parser.add_argument(
+        "-f",
+        "--force",
+        action="store_true",
+        help=(
+            "Overwrite the target file if it already exists. By default an "
+            "existing file is skipped so manual edits and agent-added "
+            "[[links]] are never lost."
+        ),
+    )
     return parser.parse_args()
 
 
@@ -225,13 +243,19 @@ def main() -> None:
 
         markdown = create_markdown(content, summary_only=args.summary)
 
-        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        output_dir = Path(args.output_dir).expanduser() if args.output_dir else OUTPUT_DIR
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         filename = sanitize_filename(actual_title) + ".md"
-        output_path = OUTPUT_DIR / filename
+        output_path = output_dir / filename
+        if output_path.exists() and not args.force:
+            print(f"Skipped: {output_path} already exists (use --force to overwrite)")
+            sys.exit(2)
         output_path.write_text(markdown, encoding="utf-8")
 
         print(f"Saved: {output_path}")
+        # Canonical URL so the caller can add a source line without guessing.
+        print(f"URL: https://en.wikipedia.org/wiki/{urllib.parse.quote(actual_title.replace(' ', '_'))}")
 
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
