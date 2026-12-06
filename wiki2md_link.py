@@ -175,7 +175,12 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    sys.exit(link_note(Path(args.note), Path(args.vault), args.dry_run, args.quiet))
+    # Obsidian Shell Commands can inject backslash escapes into prompt-filled
+    # variables (e.g. "Nicholas J\. Spykman"); mirror wiki2md.py's handling so
+    # palette-invoked paths resolve against real filenames.
+    note = Path(args.note.replace("\\", ""))
+    vault = Path(args.vault.replace("\\", ""))
+    sys.exit(link_note(note, vault, args.dry_run, args.quiet))
 
 
 if __name__ == "__main__":
