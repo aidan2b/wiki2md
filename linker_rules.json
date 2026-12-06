@@ -1,0 +1,6 @@
+{
+  "geo_tags": ["#location", "#country", "#state", "#land", "#water"],
+  "combo_tags": ["#location"],
+  "combo_separator": ", ",
+  "denylist": ["King", "Washington"]
+}
