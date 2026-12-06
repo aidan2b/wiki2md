@@ -243,6 +243,14 @@ def main() -> None:
 
         markdown = create_markdown(content, summary_only=args.summary)
 
+        # Guard against transient empty API extracts: fail loudly instead of
+        # leaving a phantom 0-byte note that later runs would skip as "exists".
+        if not markdown.strip():
+            raise ValueError(
+                f"Wikipedia returned empty content for '{title}' "
+                "(transient API issue?); no file was written - re-run to retry"
+            )
+
         output_dir = Path(args.output_dir).expanduser() if args.output_dir else OUTPUT_DIR
         output_dir.mkdir(parents=True, exist_ok=True)
 
