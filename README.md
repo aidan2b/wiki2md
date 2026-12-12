@@ -36,10 +36,15 @@ python3 wiki2md_link.py "/path/to/vault/Article Title.md" "/path/to/vault" [--dr
 ```
 
 It wraps the first occurrence of any existing root-note title in `[[Name]]`
-(longest title match wins, each title at most once per note). It skips
-headings and tag lines, footnote definitions, existing `[[...]]` links, URLs
-and the note's own title, and never re-links a title already linked in the
-note. `--dry-run` reports what would be linked without writing. Stdlib-only.
+(longest title match wins, each title at most once per note). Matching is
+title-driven and supports multi-word titles with lowercase connectors,
+Unicode letters, and internal punctuation, such as `Council on Foreign
+Relations`, `José Martí`, `Barnes & Noble`, and `Star Wars: The Empire Strikes
+Back`. Titles must start with a capital letter or digit; lowercase-leading
+titles are not auto-linked. It skips headings and tag lines, footnote
+definitions, existing `[[...]]` links, URLs and the note's own title, and never
+re-links a title already linked in the note. `--dry-run` reports what would be
+linked without writing. Stdlib-only.
 
 ### Location-aware link rules
 
@@ -60,6 +65,15 @@ The linker is configured by `linker_rules.json` (next to the script):
 
 Edit the JSON to tune behavior; no code changes needed. Always `--dry-run`
 first and audit the reported aliases before applying links.
+
+### Tests
+
+```bash
+python3 -B -m unittest -v test_wiki2md_link.py
+```
+
+The suite covers multi-word titles, Unicode, punctuation, geo guards,
+aliases, denylisting, protected spans, possessives, and link-once behavior.
 
 ## Configuration
 

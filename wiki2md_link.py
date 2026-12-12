@@ -5,11 +5,16 @@ Scans a Markdown note (e.g. a wiki2md article saved into an Obsidian vault)
 and wraps the first occurrence of any existing root-note title in [[links]].
 Deterministic replacement for a manual auto-labeling pass:
 
-- candidate mentions are maximal runs of capitalized words; a title matches
-  any word-aligned sub-span of a candidate, longest match wins, so
-  "October 2026, Forbes" links Forbes and "Forbes. According" links Forbes;
-- trailing sentence punctuation and possessives are stripped before matching
-  ("Time's" -> Time);
+- matching is title-driven: the vault's root-note titles are tokenized and
+  looked up as word-aligned spans in the note, longest match wins. This
+  supports multi-word titles with lowercase connectors, Unicode letters, and
+  internal punctuation ("Council on Foreign Relations", "José Martí",
+  "Barnes & Noble", "Star Wars: The Empire Strikes Back");
+- titles must start with a capital letter or digit, which avoids linking
+  ordinary lowercase words; lowercase connectors and punctuation inside the
+  title are fine;
+- trailing sentence punctuation and possessives stay outside the link
+  ("Time's" -> [[Time]]'s);
 - links each title at most once per note, and never re-links a title that is
   already linked somewhere in the note;
 - skips headings and tag lines (lines starting with #), footnote definitions
@@ -40,20 +45,23 @@ import json
 import re
 import sys
 from pathlib import Path
+from typing import Optional
 
-# A "word" inside a candidate mention: starts with a capital letter or digit,
-# then letters/digits/apostrophes/ampersands/internal punctuation.
-_WORD = re.compile(r"[A-Z0-9][A-Za-z0-9'’&.,\-–—]*")
-_CANDIDATE = re.compile(r"(?<![\w])" + _WORD.pattern + r"(?:[ \t]+" + _WORD.pattern + r")*")
+# A token is a Unicode letter/digit run with optional internal punctuation
+# (., &, hyphen/dashes), or a single non-whitespace symbol. Apostrophes are
+# deliberately separate tokens so a possessive suffix can remain outside a
+# link ("Time's" -> [[Time]]'s).
+_TOKEN = re.compile(r"[^\W_]+(?:[.,&\-–—][^\W_]+)*|[^\w\s]|_", re.UNICODE)
+
+# Punctuation that the original capitalized-word candidate regex treated as
+# part of a word. Used to skip the rest of a proper-name phrase after a match.
+_WORD_PUNCT = set(".,'’&-–—")
 
 # Spans the linker must never touch: existing wiki links and URLs.
 _PROTECTED = re.compile(r"\[\[[^\]]*\]\]|https?://\S+")
 
 # Existing link targets, so an already-linked title is never linked again.
 _EXISTING_LINK = re.compile(r"\[\[([^\]|]+)(?:\|[^]]*)?\]\]")
-
-_TRAILING = ".,;:!?'’"
-_TRAILING_POSS = ("'s", "’s")
 
 _DEFAULT_RULES = {
     # Any of these tags in a note's first line marks it as a geographic title.
@@ -75,6 +83,99 @@ def load_rules() -> dict:
         with path.open(encoding="utf-8") as f:
             rules.update(json.load(f))
     return rules
+
+
+def tokenize(text: str) -> list[tuple[str, int, int]]:
+    """Return (token, start, end) spans for title/note matching."""
+    return [(m.group(0), m.start(), m.end()) for m in _TOKEN.finditer(text)]
+
+
+def token_key(text: str) -> tuple[str, ...]:
+    """Return the match key for a title or alias."""
+    return tuple(m.group(0) for m in _TOKEN.finditer(text))
+
+
+def is_capitalized_word(token: str) -> bool:
+    """Whether a token starts like a proper-name word for geo guards."""
+    if not token:
+        return False
+    first = token[0]
+    return first.isupper() or first.isdigit()
+
+
+def start_allowed(tokens: list[tuple[str, int, int]], i: int, n: int) -> bool:
+    """Whether a title may start at this token.
+
+    Preserve the original conservative rule: a title must start with a capital
+    letter or digit. Lowercase connectors and punctuation are supported inside
+    the title, but a lowercase-leading note title is not auto-linked.
+    """
+    return is_capitalized_word(tokens[i][0])
+
+
+def skip_phrase_tail(tokens: list[tuple[str, int, int]], i: int, pos: int) -> int:
+    """Return the token index past the rest of a capitalized phrase.
+
+    This preserves the original linker's one-match-per-capitalized-run
+    behavior: after linking "United States" in "United States Congress", the
+    scanner does not then link "Congress" from the same phrase. Lowercase
+    words and standalone punctuation end the phrase. ``pos`` is only used to
+    detect attached punctuation; the caller's output offset is not changed.
+    """
+    tail_end = pos
+    while i < len(tokens):
+        token, start, end = tokens[i]
+        if is_capitalized_word(token):
+            tail_end = end
+            i += 1
+            continue
+        if token in _WORD_PUNCT and start == tail_end:
+            tail_end = end
+            i += 1
+            continue
+        break
+    return i
+
+
+def ends_in_capitalized_word(tokens: list[tuple[str, int, int]], end_i: int) -> bool:
+    """Whether the token before end_i belongs to a capitalized word unit."""
+    if end_i <= 0:
+        return False
+    first = end_i - 1
+    while first > 0 and tokens[first - 1][2] == tokens[first][1]:
+        first -= 1
+    return is_capitalized_word(tokens[first][0])
+
+
+def geo_allowed(tokens: list[tuple[str, int, int]], i: int, n: int,
+                segment: str) -> bool:
+    """Apply the proper-noun guard for geographic titles."""
+    if i > 0 and is_capitalized_word(tokens[i - 1][0]):
+        return False
+    end = i + n
+    if end < len(tokens) and is_capitalized_word(tokens[end][0]):
+        between = segment[tokens[end - 1][2]:tokens[end][1]]
+        if "," not in between:
+            return False
+    return True
+
+
+def select_exact(candidates: list[str], display: str) -> Optional[str]:
+    """Choose among titles that share a token key."""
+    if display in candidates:
+        return display
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def select_alias(entries: list[tuple[str, str]], display: str) -> Optional[str]:
+    """Choose an alias target, preferring an exact alias-string match."""
+    exact = [title for alias, title in entries if alias == display]
+    targets = sorted(set(exact or [title for _, title in entries]))
+    if len(targets) == 1:
+        return targets[0]
+    return None
 
 
 class Index:
@@ -118,88 +219,179 @@ class Index:
             else:
                 self.aliases[bare] = title
 
+        # Title-driven token index. Token keys let the matcher handle spaces,
+        # punctuation, Unicode, and lowercase connectors without relying on
+        # capitalized-phrase candidate extraction.
+        self.title_tokens: dict[str, tuple[str, ...]] = {}
+        self.token_titles: dict[tuple[str, ...], list[str]] = {}
+        for title in sorted(self.titles):
+            key = token_key(title)
+            if not key:
+                continue
+            self.title_tokens[title] = key
+            self.token_titles.setdefault(key, []).append(title)
+
+        self.token_aliases: dict[tuple[str, ...], list[tuple[str, str]]] = {}
+        for alias, title in self.aliases.items():
+            key = token_key(alias)
+            if key:
+                self.token_aliases.setdefault(key, []).append((alias, title))
+
+        self.token_prefixes: set[tuple[str, ...]] = set()
+        for key in list(self.token_titles) + list(self.token_aliases):
+            for size in range(1, len(key) + 1):
+                self.token_prefixes.add(key[:size])
+        self.max_tokens = max(
+            (len(key) for key in list(self.token_titles) + list(self.token_aliases)),
+            default=0,
+        )
+
+
+def covered_by_linked(tokens: list[tuple[str, int, int]], i: int, n: int,
+                      index: Index, linked: set[str]) -> bool:
+    """Whether a longer already-linked title covers this token span."""
+    if not linked:
+        return False
+    display_len = tokens[i + n - 1][2] - tokens[i][1]
+    for longer in linked:
+        if len(longer) <= display_len:
+            continue
+        key = index.title_tokens.get(longer)
+        if not key or len(key) < n:
+            continue
+        width = len(key)
+        first = max(0, i - width + 1)
+        last = min(i, len(tokens) - width)
+        for start in range(first, last + 1):
+            if start + width < i + n:
+                continue
+            if tuple(token[0] for token in tokens[start:start + width]) == key:
+                return True
+    return False
+
+
+def match_at(tokens: list[tuple[str, int, int]], i: int, segment: str,
+             index: Index, linked: set[str]):
+    """Return the longest match starting at token i, or None.
+
+    Result: (title, offset_in_segment, display, end_offset, exact).
+    """
+    if index.max_tokens <= 0:
+        return None
+    best = None  # (token_count, exact, title, display, end_offset)
+    key_parts: list[str] = []
+    max_n = min(index.max_tokens, len(tokens) - i)
+    for n in range(1, max_n + 1):
+        key_parts.append(tokens[i + n - 1][0])
+        key = tuple(key_parts)
+        if key not in index.token_prefixes:
+            break
+        display = segment[tokens[i][1]:tokens[i + n - 1][2]]
+        if len(display) < 2:
+            continue
+        if not start_allowed(tokens, i, n):
+            continue
+
+        exact_candidates = index.token_titles.get(key)
+        if exact_candidates is not None:
+            title = select_exact(exact_candidates, display)
+            if title is None:
+                continue
+            if title in linked or title in index.deny:
+                continue
+            if title in index.geo and not geo_allowed(tokens, i, n, segment):
+                continue
+            if covered_by_linked(tokens, i, n, index, linked):
+                continue
+            best = (n, True, title, display, tokens[i + n - 1][2])
+            continue
+
+        alias_entries = index.token_aliases.get(key)
+        if alias_entries:
+            title = select_alias(alias_entries, display)
+            if title is None:
+                continue
+            if title in linked or title in index.deny:
+                continue
+            if title in index.geo and not geo_allowed(tokens, i, n, segment):
+                continue
+            if covered_by_linked(tokens, i, n, index, linked):
+                continue
+            best = (n, False, title, display, tokens[i + n - 1][2])
+
+    if best is None:
+        return None
+    n, exact, title, display, end_offset = best
+    return title, tokens[i][1], display, end_offset, exact
+
 
 def match_title(raw: str, index: Index, linked: set[str]):
     """Return (title, offset_in_raw, display) for the best match in raw.
 
-    Longest word-aligned sub-span wins; exact title matches outrank alias
-    matches of the same length.
+    Longest character span wins; exact title matches outrank alias matches of
+    the same length.
     """
-    words = [(m.start(), m.end()) for m in _WORD.finditer(raw)]
-    best = None  # (key, offset, title, display)
-    for i in range(len(words)):
-        for j in range(i, len(words)):
-            sub = raw[words[i][0]:words[j][1]]
-            stripped = sub.rstrip(_TRAILING)
-            for candidate in (stripped, *(stripped[: -len(s)]
-                                          for s in _TRAILING_POSS
-                                          if stripped.endswith(s))):
-                if len(candidate) < 2:
-                    continue
-                exact = candidate in index.titles
-                alias = index.aliases.get(candidate) if not exact else None
-                if not exact and not alias:
-                    continue
-                title = candidate if exact else alias
-                if title in linked or title in index.deny:
-                    continue
-                if title in index.geo:
-                    # Geo titles must start the capitalized run and must not
-                    # be followed by another capitalized word without a comma:
-                    # "Palestine Hotel" / "Washington Post" / "Hope India" are
-                    # phrases, not links to the country/state note.
-                    if i != 0:
-                        continue
-                    if j + 1 < len(words):
-                        between = raw[words[j][1]:words[j + 1][0]]
-                        if "," not in between:
-                            continue
-                key = (len(candidate), exact)
-                if best is None or key > best[0]:
-                    best = (key, words[i][0], title, candidate)
+    tokens = tokenize(raw)
+    best = None  # ((display_length, exact), title, offset, display)
+    for i in range(len(tokens)):
+        result = match_at(tokens, i, raw, index, linked)
+        if result is None:
+            continue
+        title, offset, display, _end, exact = result
+        key = (len(display), exact)
+        if best is None or key > best[0]:
+            best = (key, title, offset, display)
     if best is None:
         return None
-    _, offset, title, display = best
-
-    # Skip when a longer already-linked title covers this candidate at word
-    # boundaries: "Sun Microsystems" is linked, so a repeated mention must
-    # not fall back to linking "Sun" inside it. Apostrophes are ignored so
-    # variants like "Sun Microsystem's" are still recognised as covered.
-    norm_raw = raw.replace("'", "").replace("’", "")
-    for longer in linked:
-        if len(longer) <= len(display):
-            continue
-        norm_longer = longer.replace("'", "").replace("’", "")
-        idx = norm_raw.find(norm_longer)
-        while idx != -1:
-            end = idx + len(norm_longer)
-            before_ok = idx == 0 or not (norm_raw[idx - 1].isalnum() or norm_raw[idx - 1] in "'’")
-            after_ok = end == len(norm_raw) or not (norm_raw[end].isalnum() or norm_raw[end] in "'’")
-            if before_ok and after_ok:
-                return None
-            idx = norm_raw.find(norm_longer, idx + 1)
+    _, title, offset, display = best
     return title, offset, display
 
 
 def link_segment(segment: str, index: Index, linked: set[str],
                  added: list[str], aliases_used: list[str]) -> str:
+    tokens = tokenize(segment)
     out: list[str] = []
     pos = 0
-    for m in _CANDIDATE.finditer(segment):
-        result = match_title(m.group(0), index, linked)
-        if result is None:
+    i = 0
+    while i < len(tokens):
+        if not is_capitalized_word(tokens[i][0]):
+            i += 1
             continue
-        title, offset, display = result
+
+        # Evaluate the whole capitalized phrase before choosing a match. This
+        # preserves the original longest-match-per-phrase behavior: in
+        # "Time, The New Yorker" the longer New Yorker title wins over Time.
+        run_end = skip_phrase_tail(tokens, i, tokens[i][1])
+        best = None  # ((display_length, exact), title, offset, display, end, start)
+        for start in range(i, run_end):
+            if not is_capitalized_word(tokens[start][0]):
+                continue
+            result = match_at(tokens, start, segment, index, linked)
+            if result is None:
+                continue
+            title, offset, display, end_offset, exact = result
+            key = (len(display), exact)
+            if best is None or key > best[0]:
+                best = (key, title, offset, display, end_offset, start)
+
+        if best is None:
+            i = run_end
+            continue
+
+        _key, title, offset, display, end_offset, start = best
         linked.add(title)
         added.append(title)
         if title != display:
             aliases_used.append(f"{display}→{title}")
-        raw = m.group(0)
-        out.append(segment[pos:m.start()])
-        out.append(raw[:offset])
+        out.append(segment[pos:offset])
         out.append(f"[[{title}|{display}]]" if title != display else f"[[{title}]]")
-        out.append(raw[offset + len(display):])  # trailing punctuation, possessive, rest
-        pos = m.end()
+        pos = end_offset
+
+        i = start
+        while i < len(tokens) and tokens[i][1] < pos:
+            i += 1
+        if ends_in_capitalized_word(tokens, i):
+            i = skip_phrase_tail(tokens, i, pos)
     out.append(segment[pos:])
     return "".join(out)
 
